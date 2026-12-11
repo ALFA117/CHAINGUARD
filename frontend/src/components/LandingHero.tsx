@@ -23,8 +23,9 @@ export default function LandingHero() {
   const messageRef = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   // The animated network stays faint behind the copy and the live-scan card.
+  // Only the copy's text lines and buttons are calmed, so the gaps stay lively.
   const calmZones = useRef<CalmZone[]>([
-    { ref: messageRef, min: 0.28, feather: 90 },
+    { ref: messageRef, min: 0.18, feather: 64, text: true },
     { ref: previewRef, min: 0.4, feather: 28 },
   ]).current;
 

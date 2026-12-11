@@ -10,7 +10,11 @@ import { RefObject, useEffect, useRef } from 'react';
  * - Pauses when the tab is hidden or the hero is offscreen.
  * - devicePixelRatio capped at 2, node count scales with the hero's area.
  * - Behind the copy and the preview card (calm zones) the network is dimmed so
- *   text stays readable; it is strongest in the empty areas around them.
+ *   text stays readable; it is strongest in the empty areas around them. The
+ *   dimming is a per-pixel mask, so a link that crosses a line of text fades
+ *   only where it crosses and stays bright in the gaps.
+ * - If the device can't keep the page near 24 fps (e.g. software rendering),
+ *   it stops animating and keeps a still frame.
  */
 
 export interface CalmZone {
@@ -20,6 +24,11 @@ export interface CalmZone {
   min: number;
   /** Soft edge around the box, in px. */
   feather: number;
+  /**
+   * Calm only the text lines and controls inside the element, not its whole
+   * box, so the gaps between and beside them stay lively.
+   */
+  text?: boolean;
 }
 
 interface ChainNetworkProps {
@@ -44,7 +53,6 @@ interface NetNode {
   cyan: boolean;
   tw: number; // twinkle phase
   flash: number; // 0..1, set when a pulse arrives
-  s: number; // strength for this frame (1 = open area, lower = behind text)
 }
 
 interface Pulse {
@@ -70,6 +78,13 @@ const RED = '248,113,113';
 const POINTER_REACH = 170;
 const LINK_MAX_ALPHA = 0.75;
 const BUCKETS = 10; // links are batched by alpha into this many strokes per colour
+const MASK_CELL = 4; // px per cell of the calm-zone mask (smoothly upscaled)
+// Watchdog: if most frames are slower than this rate for two windows in a row,
+// stop animating. It looks at the 75th percentile of frame times, not the
+// average, so a few long page-load frames don't trip it.
+const MIN_FPS = 24;
+const WATCH_WARMUP = 1000; // ms ignored after (re)starting
+const WATCH_WINDOW = 1500; // ms
 
 function makeGlow(rgb: string): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -84,6 +99,20 @@ function makeGlow(rgb: string): HTMLCanvasElement {
     g.fillRect(0, 0, 64, 64);
   }
   return c;
+}
+
+/** Line boxes of the text inside `el`, plus its buttons and links. */
+function textRects(el: HTMLElement): DOMRect[] {
+  const out: DOMRect[] = [];
+  const range = document.createRange();
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!n.textContent?.trim()) continue;
+    range.selectNodeContents(n);
+    for (const r of Array.from(range.getClientRects())) if (r.width && r.height) out.push(r);
+  }
+  el.querySelectorAll('button, a').forEach((c) => out.push(c.getBoundingClientRect()));
+  return out;
 }
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
@@ -107,6 +136,10 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
 
     const glowIndigo = makeGlow(INDIGO);
     const glowCyan = makeGlow(CYAN);
+    // Low-res alpha mask of the calm zones, erased from each finished frame.
+    const mask = document.createElement('canvas');
+    const maskCtx = mask.getContext('2d');
+    let maskKey = '';
 
     let w = 0;
     let h = 0;
@@ -125,10 +158,17 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
     let last = 0;
     let spawnIn = 0.4;
     let calmTimer = 0;
-    // Low-power mode: if the device can't keep up (e.g. software rendering),
-    // redraw at ~24 fps instead of every frame.
+    // Low-power mode: if the device can't keep up, redraw at ~24 fps instead
+    // of every frame.
     let slowFrames = 0;
     let lowPower = false;
+    // Watchdog: when even that is too much, keep a still frame.
+    let frozen = false;
+    let winStart = 0;
+    let winPrev = 0;
+    const winTimes: number[] = [];
+    let slowWindows = 0;
+    let disposed = false;
 
     function newNode(): NetNode {
       const angle = rand(0, Math.PI * 2);
@@ -142,8 +182,46 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
         cyan: Math.random() < 0.32,
         tw: rand(0, Math.PI * 2),
         flash: 0,
-        s: 1,
       };
+    }
+
+    /** Strength at a point; `grow` is the radius of what is drawn there (glow, ring). */
+    function strength(x: number, y: number, grow = 0) {
+      let s = 1;
+      for (const c of boxes) {
+        const dx = Math.max(c.x0 - x, 0, x - c.x1);
+        if (dx - grow >= c.feather) continue;
+        const dy = Math.max(c.y0 - y, 0, y - c.y1);
+        if (dy - grow >= c.feather) continue;
+        const d = Math.max(0, Math.sqrt(dx * dx + dy * dy) - grow);
+        if (d >= c.feather) continue;
+        const t = d / c.feather;
+        s = Math.min(s, c.min + (1 - c.min) * t * t * (3 - 2 * t));
+      }
+      return s;
+    }
+
+    /** Rebuilds the mask (alpha = 1 - strength) when the zones or the size changed. */
+    function buildMask() {
+      if (!maskCtx) return;
+      const key = `${w}x${h}|${boxes
+        .map((c) => `${Math.round(c.x0)},${Math.round(c.y0)},${Math.round(c.x1)},${Math.round(c.y1)}`)
+        .join(';')}`;
+      if (key === maskKey) return;
+      maskKey = key;
+      const mw = Math.ceil(w / MASK_CELL) + 1;
+      const mh = Math.ceil(h / MASK_CELL) + 1;
+      mask.width = mw;
+      mask.height = mh;
+      const img = maskCtx.createImageData(mw, mh);
+      const d = img.data;
+      for (let j = 0; j < mh; j++) {
+        const y = (j + 0.5) * MASK_CELL;
+        for (let i = 0; i < mw; i++) {
+          d[(j * mw + i) * 4 + 3] = Math.round((1 - strength((i + 0.5) * MASK_CELL, y)) * 255);
+        }
+      }
+      maskCtx.putImageData(img, 0, 0);
     }
 
     function measureCalm() {
@@ -155,29 +233,19 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
       for (const z of calmZones.current ?? []) {
         const el = z.ref.current;
         if (!el) continue;
-        const a = el.getBoundingClientRect();
-        boxes.push({
-          x0: a.left - b.left,
-          y0: a.top - b.top,
-          x1: a.right - b.left,
-          y1: a.bottom - b.top,
-          min: small ? Math.min(1, z.min + 0.1) : z.min,
-          feather: small ? z.feather * 0.5 : z.feather,
-        });
+        const feather = small ? z.feather * (z.text ? 0.625 : 0.5) : z.feather;
+        for (const a of z.text ? textRects(el) : [el.getBoundingClientRect()]) {
+          boxes.push({
+            x0: a.left - b.left,
+            y0: a.top - b.top,
+            x1: a.right - b.left,
+            y1: a.bottom - b.top,
+            min: z.min,
+            feather,
+          });
+        }
       }
-    }
-
-    function strength(x: number, y: number) {
-      let s = 1;
-      for (const c of boxes) {
-        const dx = Math.max(c.x0 - x, 0, x - c.x1);
-        const dy = Math.max(c.y0 - y, 0, y - c.y1);
-        const d = Math.hypot(dx, dy);
-        if (d >= c.feather) continue;
-        const t = d / c.feather;
-        s = Math.min(s, c.min + (1 - c.min) * t * t * (3 - 2 * t));
-      }
-      return s;
+      buildMask();
     }
 
     /** Returns true when the canvas size changed (and was cleared). */
@@ -207,12 +275,13 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
       w = nw;
       h = nh;
 
-      // Fewer, closer-linked nodes on phones; density follows the hero's area.
+      // Phones get a denser net with shorter links: the copy fills most of the
+      // width there, so the gaps around it need enough nodes to read as alive.
       const small = w < 640;
       linkDist = small ? 120 : 165;
-      maxPulses = small ? 4 : 6;
+      maxPulses = small ? 5 : 6;
       const target = Math.round(
-        small ? clamp((w * h) / 10500, 18, 42) : clamp((w * h) / 10000, 30, 100),
+        small ? clamp((w * h) / 7000, 24, 64) : clamp((w * h) / 10000, 30, 100),
       );
       while (nodes.length < target) nodes.push(newNode());
       if (nodes.length > target) {
@@ -240,7 +309,7 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
       // Prefer starting in the open areas, away from the copy.
       for (let tries = 0; tries < 8; tries++) {
         const i = Math.floor(Math.random() * nodes.length);
-        if (nodes[i].s < 0.8 && tries < 6) continue;
+        if (tries < 6 && strength(nodes[i].x, nodes[i].y) < 0.8) continue;
         const j = neighbor(i, -1);
         if (j < 0) continue;
         pulses.push({ from: i, to: j, t: 0, dur: rand(0.55, 0.9), hops: Math.floor(rand(2, 6)) });
@@ -301,7 +370,6 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
     function draw(animated: boolean) {
       if (!ctx) return;
       ctx.clearRect(0, 0, w, h);
-      for (const n of nodes) n.s = strength(n.x, n.y);
 
       // Links, batched by colour and alpha bucket (a handful of strokes per frame)
       const L = linkDist;
@@ -317,7 +385,7 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
           if (d2 > L2) continue;
           const k = 1 - Math.sqrt(d2) / L;
           const lit = Math.max(a.flash, b.flash);
-          const alpha = (k * 0.3 + lit * k * 0.45) * Math.min(a.s, b.s);
+          const alpha = k * 0.3 + lit * k * 0.45;
           if (alpha < 0.012) continue;
           const level = Math.min(BUCKETS - 1, Math.floor((alpha / LINK_MAX_ALPHA) * BUCKETS));
           buckets[(lit > 0.15 ? BUCKETS : 0) + level].push(a.x, a.y, b.x, b.y);
@@ -347,7 +415,7 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
           const d2 = dx * dx + dy * dy;
           if (d2 > R2) continue;
           const k = 1 - Math.sqrt(d2) / POINTER_REACH;
-          const alpha = k * k * 0.38 * n.s;
+          const alpha = k * k * 0.38;
           if (alpha < 0.01) continue;
           ctx.strokeStyle = `rgba(${CYAN},${alpha.toFixed(3)})`;
           ctx.beginPath();
@@ -362,63 +430,94 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
         const tw = animated ? 0.75 + 0.25 * Math.sin(n.tw) : 0.85;
         const glow = n.cyan ? glowCyan : glowIndigo;
         const size = n.r * 9 + n.flash * 14;
-        ctx.globalAlpha = (0.22 * tw + n.flash * 0.55) * n.s;
+        ctx.globalAlpha = 0.22 * tw + n.flash * 0.55;
         ctx.drawImage(glow, n.x - size / 2, n.y - size / 2, size, size);
         ctx.globalAlpha = 1;
-        ctx.fillStyle = `rgba(${n.cyan ? CYAN : INDIGO},${((0.65 * tw + n.flash * 0.35) * n.s).toFixed(3)})`;
+        ctx.fillStyle = `rgba(${n.cyan ? CYAN : INDIGO},${(0.65 * tw + n.flash * 0.35).toFixed(3)})`;
         ctx.beginPath();
         ctx.arc(n.x, n.y, n.r + n.flash * 0.8, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      if (!animated) return;
+      if (animated) {
+        // Scan pulses travelling along links
+        for (const p of pulses) {
+          const a = nodes[p.from];
+          const b = nodes[p.to];
+          if (!a || !b || Math.hypot(b.x - a.x, b.y - a.y) > linkDist * 1.4) continue;
+          const e = p.t < 0.5 ? 2 * p.t * p.t : 1 - Math.pow(-2 * p.t + 2, 2) / 2;
+          const x = a.x + (b.x - a.x) * e;
+          const y = a.y + (b.y - a.y) * e;
+          // On top of the mask: bright pulses fade out almost fully near text.
+          const s = strength(x, y, 11);
+          const trail = ctx.createLinearGradient(a.x, a.y, x, y);
+          trail.addColorStop(0, `rgba(${CYAN},0)`);
+          trail.addColorStop(1, `rgba(${CYAN},${(0.75 * s).toFixed(3)})`);
+          ctx.strokeStyle = trail;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(x, y);
+          ctx.stroke();
+          ctx.lineWidth = 1;
+          ctx.globalAlpha = 0.85 * s;
+          ctx.drawImage(glowCyan, x - 11, y - 11, 22, 22);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = `rgba(236,254,255,${(0.95 * s).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(x, y, 1.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
 
-      // Scan pulses travelling along links
-      for (const p of pulses) {
-        const a = nodes[p.from];
-        const b = nodes[p.to];
-        if (!a || !b || Math.hypot(b.x - a.x, b.y - a.y) > linkDist * 1.4) continue;
-        const e = p.t < 0.5 ? 2 * p.t * p.t : 1 - Math.pow(-2 * p.t + 2, 2) / 2;
-        const x = a.x + (b.x - a.x) * e;
-        const y = a.y + (b.y - a.y) * e;
-        // Squared: bright pulses fade out almost fully when they cross text.
-        const s0 = Math.min(a.s, b.s, strength(x, y));
-        const s = s0 * s0;
-        const trail = ctx.createLinearGradient(a.x, a.y, x, y);
-        trail.addColorStop(0, `rgba(${CYAN},0)`);
-        trail.addColorStop(1, `rgba(${CYAN},${(0.75 * s).toFixed(3)})`);
-        ctx.strokeStyle = trail;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(x, y);
-        ctx.stroke();
+        // End-of-scan rings: cyan = checked, red = finding
+        for (const r of rings) {
+          const radius = 4 + r.t * (r.bug ? 30 : 22);
+          const s = strength(r.x, r.y, radius + 1);
+          const fade = 1 - r.t;
+          ctx.strokeStyle = `rgba(${r.bug ? RED : CYAN},${(fade * fade * 0.6 * s).toFixed(3)})`;
+          ctx.lineWidth = r.bug ? 1.4 : 1.1;
+          ctx.beginPath();
+          ctx.arc(r.x, r.y, radius, 0, Math.PI * 2);
+          ctx.stroke();
+        }
         ctx.lineWidth = 1;
-        ctx.globalAlpha = 0.85 * s;
-        ctx.drawImage(glowCyan, x - 11, y - 11, 22, 22);
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = `rgba(236,254,255,${(0.95 * s).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(x, y, 1.6, 0, Math.PI * 2);
-        ctx.fill();
       }
 
-      // End-of-scan rings: cyan = checked, red = finding
-      for (const r of rings) {
-        const s0 = strength(r.x, r.y);
-        const s = s0 * s0;
-        const fade = 1 - r.t;
-        ctx.strokeStyle = `rgba(${r.bug ? RED : CYAN},${(fade * fade * 0.6 * s).toFixed(3)})`;
-        ctx.lineWidth = r.bug ? 1.4 : 1.1;
-        ctx.beginPath();
-        ctx.arc(r.x, r.y, 4 + r.t * (r.bug ? 30 : 22), 0, Math.PI * 2);
-        ctx.stroke();
+      // Dim everything behind the calm zones, pixel by pixel.
+      if (boxes.length && mask.width > 0) {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.drawImage(mask, 0, 0, mask.width * MASK_CELL, mask.height * MASK_CELL);
+        ctx.globalCompositeOperation = 'source-over';
       }
-      ctx.lineWidth = 1;
+    }
+
+    function freeze() {
+      frozen = true;
+      stop();
+      pulses = [];
+      rings = [];
+      pointer = null;
+      draw(false);
     }
 
     function frame(now: number) {
       raf = requestAnimationFrame(frame);
+      // Page frame times (every rAF tick, drawn or not) over short windows.
+      if (now >= winStart) {
+        if (winPrev) winTimes.push(now - winPrev);
+        winPrev = now;
+        if (now - winStart >= WATCH_WINDOW && winTimes.length) {
+          winTimes.sort((a, b) => a - b);
+          const p75 = winTimes[Math.floor(winTimes.length * 0.75)];
+          slowWindows = p75 > 1000 / MIN_FPS ? slowWindows + 1 : 0;
+          winStart = now;
+          winTimes.length = 0;
+          if (slowWindows >= 2) {
+            freeze();
+            return;
+          }
+        }
+      }
       const elapsed = (now - last) / 1000;
       if (lowPower && elapsed < 1 / 24) return;
       last = now;
@@ -432,9 +531,13 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
     }
 
     function start() {
-      if (running || reduced || !inView || document.hidden) return;
+      if (running || frozen || reduced || !inView || document.hidden) return;
       running = true;
       last = performance.now();
+      winStart = last + WATCH_WARMUP;
+      winPrev = 0;
+      winTimes.length = 0;
+      slowWindows = 0;
       raf = requestAnimationFrame(frame);
     }
 
@@ -448,11 +551,23 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
     start();
 
     // Redraw right away after a resize so the cleared canvas never shows blank.
+    // When there is no loop (reduced motion, frozen, paused) the still frame is
+    // also redrawn when a calm zone changes, so the dimming follows the content.
     const ro = new ResizeObserver(() => {
-      if (resize()) draw(running);
+      if (resize() || !running) draw(running);
     });
     ro.observe(host);
     for (const z of calmZones.current ?? []) if (z.ref.current) ro.observe(z.ref.current);
+
+    // Entrance animations and late fonts move the text without resizing the
+    // host: re-measure the calm zones once they settle.
+    const onSettle = () => {
+      if (disposed) return;
+      measureCalm();
+      if (!running) draw(false);
+    };
+    host.addEventListener('animationend', onSettle);
+    document.fonts?.ready.then(onSettle).catch(() => {});
 
     const io = new IntersectionObserver((entries) => {
       inView = entries.some((e) => e.isIntersecting);
@@ -497,7 +612,9 @@ export default function ChainNetwork({ calm }: ChainNetworkProps) {
     }
 
     return () => {
+      disposed = true;
       stop();
+      host.removeEventListener('animationend', onSettle);
       ro.disconnect();
       io.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
