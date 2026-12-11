@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { REENTRANCY_EXAMPLE } from './CodeEditor';
+import ChainNetwork, { CalmZone } from './ChainNetwork';
 import { analyzeContract } from '../api/analyze';
 import SecurityScore from './SecurityScore';
 import { AnalysisResult } from '../types';
@@ -19,6 +20,13 @@ const SEVERITY_BORDER: Record<string, string> = {
 
 export default function LandingHero() {
   const [preview, setPreview] = useState<AnalysisResult | null>(null);
+  const messageRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
+  // The animated network stays faint behind the copy and the live-scan card.
+  const calmZones = useRef<CalmZone[]>([
+    { ref: messageRef, min: 0.28, feather: 90 },
+    { ref: previewRef, min: 0.4, feather: 28 },
+  ]).current;
 
   // The hero preview is a REAL scan, not a mockup: it runs the same
   // analyzeContract() the "Analyze Contract" button below uses, against the
@@ -39,13 +47,16 @@ export default function LandingHero() {
 
   return (
     <section className="relative overflow-hidden border-b border-gray-800/60 px-6 py-14 sm:py-20">
+      {/* Animated chain network behind everything, kept faint behind text */}
+      <ChainNetwork calm={calmZones} />
+
       {/* Ambient glow, matches the header's accent treatment */}
       <div className="pointer-events-none absolute -top-24 left-1/4 h-72 w-72 rounded-full bg-indigo-600/10 blur-3xl" />
       <div className="pointer-events-none absolute top-10 right-0 h-64 w-64 rounded-full bg-cyan-500/10 blur-3xl" />
 
       <div className="relative max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] gap-10 lg:gap-16 items-center">
         {/* Left: message */}
-        <div className="animate-fade-in-up">
+        <div ref={messageRef} className="animate-fade-in-up">
           <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight leading-tight text-white">
             Find the bug before it costs millions.
           </h1>
@@ -91,7 +102,7 @@ export default function LandingHero() {
 
         {/* Right: a live scan of ReentrancyVuln.sol via the real analyzer -- not a mockup */}
         <div className="animate-fade-in-up delay-150 relative">
-          <div className="glass rounded-2xl p-4 shadow-2xl shadow-black/40 border border-gray-700/50">
+          <div ref={previewRef} className="glass rounded-2xl p-4 shadow-2xl shadow-black/40 border border-gray-700/50">
             <div className="flex items-center gap-2 px-1 pb-3 border-b border-gray-800/60 mb-3">
               <span className="w-2.5 h-2.5 rounded-full bg-red-500/70" />
               <span className="w-2.5 h-2.5 rounded-full bg-yellow-500/70" />
