@@ -43,7 +43,7 @@ Smart contracts are **immutable once deployed**, and a single bug can drain mill
 
 Paste a Solidity contract (or pick one of the six built-in examples) and get a report in well under a second:
 
-- a **verdict and security score** (0–100: 100 minus 20 per High, 10 per Medium, 5 per Low), where a High finding always outranks the number, so the report never says "secure" with a High issue open;
+- a **security score** (0–100: 100 minus 20 per High, 10 per Medium, 5 per Low) with a count per severity; the label (Secure, Needs Review, Critical) comes from the score alone, so a contract with one High finding still shows 80 and "Secure": read the findings, not just the number;
 - each finding with its **SWC id, the affected line, the matched code, why it matters and a suggested fix**;
 - a **PDF audit report** generated in the browser, ready to attach to a pull request, a DAO proposal or a client hand-off.
 
@@ -53,12 +53,12 @@ No install, no account, no API key.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/img/scan.jpg" alt="Report for ReentrancyVuln.sol: High risk, score 80, reentrancy finding at line 11" /><br/><b>Report with verdict:</b> <code>ReentrancyVuln.sol</code> gets "High risk", score 80 and one SWC-107 finding at line 11, opened by default with the matched code.</td>
-<td width="50%"><img src="docs/img/safe.jpg" alt="Report for SafeVault.sol: no findings, score 100, with an out-of-scope reminder" /><br/><b>Honest "no findings":</b> <code>SafeVault.sol</code> passes all six checks, and the report says that is not proof the contract is safe.</td>
+<td width="50%"><img src="docs/img/scan.jpg" alt="Report for ReentrancyVuln.sol: score 80, one High reentrancy finding at line 11, expanded with the affected code and fix" /><br/><b>Report per contract:</b> <code>ReentrancyVuln.sol</code> scores 80 with one High SWC-107 finding at line 11; expanded, it shows the affected code, why it matters and a suggested fix.</td>
+<td width="50%"><img src="docs/img/safe.jpg" alt="Report for SafeVault.sol: score 100, no vulnerabilities detected" /><br/><b>Clean result:</b> <code>SafeVault.sol</code>, the safe reference contract, passes all six checks with a score of 100. Passing is not proof the contract is safe: anything outside the six patterns is not checked.</td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/img/reglas.jpg" alt="Table of the six rules with SWC id, trigger and severity" /><br/><b>Six rules mapped to the SWC Registry</b>, the closest thing Web3 has to the OWASP Top 10.</td>
-<td width="50%"><img src="docs/img/como.jpg" alt="How it works: paste, run, read; PDF report in one click; under a second; no install; MIT" /><br/><b>Paste, run, read:</b> Monaco editor, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd> to scan, and one-click PDF export.</td>
+<td width="50%"><img src="docs/img/reglas.jpg" alt="Feature tiles (PDF report, under a second, no install) above the six rule cards, each with its SWC id and trigger" /><br/><b>Six rules mapped to the SWC Registry</b>, the closest thing Web3 has to the OWASP Top 10.</td>
+<td width="50%"><img src="docs/img/como.jpg" alt="Scanner ready to run: ReentrancyVuln.sol in the Monaco editor and three steps: paste contract, click Analyze, get instant report" /><br/><b>Paste, run, read:</b> pick one of six examples or paste your own into the Monaco editor, click <i>Analyze Contract</i>, and export the report to PDF in one click.</td>
 </tr>
 </table>
 
@@ -88,7 +88,7 @@ flowchart LR
 - **Primary API:** `frontend/api/analyze.js`, a zero-dependency Vercel serverless function on the same domain as the app (no CORS).
 - **Alternative deployment:** the same analyzer as a Supabase Edge Function (`supabase/functions/analyze`); the current frontend only calls `/api/analyze`.
 - **Standalone backend:** `backend/` is an Express + TypeScript service using `@solidity-parser/parser`, with Railway config; the deployed site uses the Vercel function.
-- jsPDF is loaded only when someone exports a report.
+- The PDF report is generated in the browser with jsPDF from the scan result; exporting does not call the API again.
 
 ### ChainGuard vs. other tools
 
@@ -109,7 +109,7 @@ ChainGuard trades depth for speed and accessibility: Slither and MythX analyze f
 | Layer | Technology |
 |:--|:--|
 | Frontend | React 18 · Vite 5 · TypeScript · Tailwind CSS · Monaco Editor (`@monaco-editor/react`) · axios |
-| Reports | jsPDF (lazy-loaded) |
+| Reports | jsPDF (generated in the browser) |
 | Analysis API | Vercel serverless function (Node.js, regex rules) · Supabase Edge Function (alternative) |
 | Alternative backend | Express · TypeScript · `@solidity-parser/parser` (Railway) |
 | Hosting | Vercel |
