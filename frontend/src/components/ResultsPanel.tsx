@@ -103,7 +103,7 @@ export default function ResultsPanel({ isLoading, result, error }: ResultsPanelP
             </svg>
           </div>
           <div className="absolute inset-0 rounded-full border border-indigo-500/15 animate-pulse" style={{ transform: 'scale(1.5)' }} />
-          <div className="absolute inset-0 rounded-full border border-cyan-500/08" style={{ transform: 'scale(1.85)' }} />
+          <div className="absolute inset-0 rounded-full border border-cyan-500/10" style={{ transform: 'scale(1.85)' }} />
         </div>
 
         {/* Text */}
